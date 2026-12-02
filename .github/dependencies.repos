@@ -5,7 +5,10 @@
 repositories:
   krabi-msgs:
     type: git
-    url: https://github.com/VictorDubois/krabi-msgs.git
+    # TEMPORARY, to be reverted before merging: CorrectPose is only on this branch
+    # until https://github.com/VictorDubois/krabi-msgs/pull/2 is merged.
+    url: https://github.com/Acidpix/krabi-msgs.git
+    version: feature/recalage-bordure
   goal_strategy:
     type: git
     url: https://github.com/VictorDubois/goal_strategy.git
