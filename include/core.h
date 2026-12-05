@@ -78,6 +78,12 @@ public:
     ~Core();
     int Setup();
     State Loop();
+
+    // Read-only accessor for tests
+    State getState() const
+    {
+        return m_state;
+    }
     bool isOver();
     void produce_diagnostics(diagnostic_updater::DiagnosticStatusWrapper& stat);
 
@@ -203,6 +209,13 @@ private:
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr m_lidar_sub;
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr m_lidar_behind_sub;
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr m_tirette_sub;
+
+    // The robot boots without the tirette: the match only starts once it was seen inserted, then removed
+    bool m_tirette_inserted = false;
+    // Before the match, motors stay off until goal_strat gives a first order (recalage bordure)
+    bool m_strat_movement_received = false;
+    // cmd_vel while pushing against a wall in simulation, 0 = unused (real robot: PWM override)
+    double m_recalage_cmd_vel = 0.;
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr m_odometry_sub;
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr m_odometry_slash_sub;
     rclcpp::Subscription<krabi_msgs::msg::StratMovement>::SharedPtr m_strat_movement_sub;

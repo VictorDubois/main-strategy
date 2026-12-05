@@ -15,6 +15,7 @@
 #include <chrono>
 #include <memory>
 #include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 #include <rclcpp/rclcpp.hpp>
@@ -146,32 +147,69 @@ TEST_F(CoreNodeTest, TransitionsFromInitOdomToWaitTirette)
       << "Node must not enter EXIT state within 3 s of startup (match timer not started)";
 }
 
-TEST_F(CoreNodeTest, TiretteStartsMatch)
+namespace
+{
+void publish_tirette(rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr pub,
+                     rclcpp::executors::SingleThreadedExecutor& exec,
+                     bool a_removed)
+{
+    std_msgs::msg::Bool msg;
+    msg.data = a_removed; // true = tirette absent / removed
+    for (int i = 0; i < 5; ++i)
+    {
+        pub->publish(msg);
+        exec.spin_some(std::chrono::milliseconds(50));
+    }
+}
+} // namespace
+
+// Before the match, motors stay off until goal_strat gives a first order (default goal is (0, 0))
+TEST_F(CoreNodeTest, MotorsDisabledInWaitTiretteWithoutOrder)
 {
     node_->Setup();
+    std::vector<bool> enables;
+    auto sub = node_->create_subscription<std_msgs::msg::Bool>(
+      "enable_motor", 10, [&](std_msgs::msg::Bool::SharedPtr msg) { enables.push_back(msg->data); });
 
-    // Create a publisher on the tirette topic using the node's own graph so
-    // it is in the same ROS context.
+    spin_until([this]() { return node_->getState() == Core::State::WAIT_TIRETTE; }, 3000);
+    enables.clear();
+    spin_until([&]() { return enables.size() >= 3; }, 3000);
+
+    ASSERT_GE(enables.size(), 3u);
+    for (bool enabled : enables)
+    {
+        EXPECT_FALSE(enabled);
+    }
+}
+
+// ROS boots without the tirette: "absent" must not start the match
+TEST_F(CoreNodeTest, AbsentTiretteDoesNotStartMatch)
+{
+    node_->Setup();
     auto tirette_pub = node_->create_publisher<std_msgs::msg::Bool>("tirette", 1);
 
-    // Let the node advance out of INIT_ODOM_TODO first (~600 ms)
+    rclcpp::executors::SingleThreadedExecutor exec;
+    exec.add_node(node_);
+    exec.spin_some(std::chrono::milliseconds(700)); // INIT_ODOM_TODO -> WAIT_TIRETTE
+
+    publish_tirette(tirette_pub, exec, true);
+    EXPECT_EQ(node_->getState(), Core::State::WAIT_TIRETTE);
+}
+
+// Inserted, then removed: the match starts
+TEST_F(CoreNodeTest, TiretteInsertedThenRemovedStartsMatch)
+{
+    node_->Setup();
+    auto tirette_pub = node_->create_publisher<std_msgs::msg::Bool>("tirette", 1);
+
     rclcpp::executors::SingleThreadedExecutor exec;
     exec.add_node(node_);
     exec.spin_some(std::chrono::milliseconds(700));
 
-    // Publish tirette = True to trigger WAIT_TIRETTE → NORMAL
-    std_msgs::msg::Bool msg;
-    msg.data = true;
-    for (int i = 0; i < 5; ++i)
-    {
-        tirette_pub->publish(msg);
-        exec.spin_some(std::chrono::milliseconds(50));
-    }
-
-    // After pulling the tirette the robot should be in NORMAL state.
-    // isOver() only returns true in EXIT state — it should remain false.
-    EXPECT_FALSE(node_->isOver())
-      << "After tirette=True the node must be in NORMAL state, not EXIT";
+    publish_tirette(tirette_pub, exec, false);
+    EXPECT_EQ(node_->getState(), Core::State::WAIT_TIRETTE);
+    publish_tirette(tirette_pub, exec, true);
+    EXPECT_EQ(node_->getState(), Core::State::NORMAL);
 }
 
 // ---------------------------------------------------------------------------

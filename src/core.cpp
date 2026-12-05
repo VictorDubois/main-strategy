@@ -59,7 +59,11 @@ void Core::updateGoal(geometry_msgs::msg::PoseStamped /*goal_pose*/)
 
 void Core::updateTirette(std_msgs::msg::Bool starting)
 {
-    if (starting.data && (m_state == State::WAIT_TIRETTE || m_state == State::INIT_ODOM_TODO))
+    // ROS boots without the tirette: "not inserted" alone must never start the match, it has to
+    // be seen inserted first (krabi_gpio filters the contact bounces)
+    m_tirette_inserted = m_tirette_inserted || !starting.data;
+    if (starting.data && m_tirette_inserted
+        && (m_state == State::WAIT_TIRETTE || m_state == State::INIT_ODOM_TODO))
     {
         RCLCPP_INFO_STREAM(this->get_logger(), "Go for launch!");
 
@@ -139,6 +143,7 @@ void Core::updateStratMovement(krabi_msgs::msg::StratMovement move)
     m_strat_movement_parameters = move;
     m_goal_pose = Pose(move.goal_pose.pose);
     m_goal_pose_stamped = move.goal_pose;
+    m_strat_movement_received = true;
 }
 
 Core::Core()
@@ -173,6 +178,10 @@ Core::Core()
 
     this->declare_parameter("maxCurrent", 1.7f);
     m_max_current = this->get_parameter("maxCurrent").as_double();
+
+    // Simulation only: Gazebo ignores the PWM override of the recalage bordure, so push with this
+    // cmd_vel instead. 0 on the real robot (the STM32 uses the PWM override)
+    m_recalage_cmd_vel = this->declare_parameter("recalageCmdVel", 0.0);
 
     RCLCPP_INFO(this->get_logger(), m_is_blue ? "Is Blue !" : "Not Blue :'(");
 
@@ -523,11 +532,16 @@ Core::State Core::Loop()
             m_state = State::WAIT_TIRETTE;
         }
     }
-    else if (m_state == State::WAIT_TIRETTE)
+    else if (m_state == State::WAIT_TIRETTE && !m_strat_movement_received)
     {
+        // goal_strat has not ordered anything yet: motors off (default goal is (0, 0), and the
+        // robot may still be carried to the table)
         setMotorsSpeed(Vitesse(0), VitesseAngulaire(0), false, false);
     }
-    else if (m_state == State::NORMAL)
+    // Once goal_strat has given an order, the same motion control runs before the match (recalage
+    // bordure). The chrono only starts with the tirette, and isTimeToStop() is not checked in
+    // WAIT_TIRETTE.
+    else if (m_state == State::NORMAL || m_state == State::WAIT_TIRETTE)
     {
         m_distance_to_goal = (m_goal_pose.getPosition() - m_current_pose.getPosition()).getNorme();
 
@@ -700,10 +714,18 @@ Core::State Core::Loop()
         m_motion_debug_pub->publish(m_motion_debug_msg);
         publishDnfDebug();
 
+        // Simulation only (recalageCmdVel > 0): push against the wall with a small constant
+        // cmd_vel (sign handled by reverseGear() in setMotorsSpeed)
+        if (recalage_bordure() && m_recalage_cmd_vel > 0.)
+        {
+            m_linear_speed_cmd = Vitesse(m_recalage_cmd_vel);
+            m_angular_speed_cmd = VitesseAngulaire(0);
+        }
+
         // Set motors speed according to values computed before
         setMotorsSpeed(m_linear_speed_cmd, m_angular_speed_cmd, true, false);
 
-    } // End of m_state == State::NORMAL
+    } // End of m_state == State::NORMAL (or WAIT_TIRETTE with an order from goal_strat)
     if (m_state == State::EXIT)
     {
         stopMotors();
