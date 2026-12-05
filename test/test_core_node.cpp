@@ -188,9 +188,9 @@ TEST_F(CoreNodeTest, AbsentTiretteDoesNotStartMatch)
     node_->Setup();
     auto tirette_pub = node_->create_publisher<std_msgs::msg::Bool>("tirette", 1);
 
+    ASSERT_TRUE(spin_until([this]() { return node_->getState() == Core::State::WAIT_TIRETTE; }, 3000));
     rclcpp::executors::SingleThreadedExecutor exec;
     exec.add_node(node_);
-    exec.spin_some(std::chrono::milliseconds(700)); // INIT_ODOM_TODO -> WAIT_TIRETTE
 
     publish_tirette(tirette_pub, exec, true);
     EXPECT_EQ(node_->getState(), Core::State::WAIT_TIRETTE);
@@ -202,9 +202,9 @@ TEST_F(CoreNodeTest, TiretteInsertedThenRemovedStartsMatch)
     node_->Setup();
     auto tirette_pub = node_->create_publisher<std_msgs::msg::Bool>("tirette", 1);
 
+    ASSERT_TRUE(spin_until([this]() { return node_->getState() == Core::State::WAIT_TIRETTE; }, 3000));
     rclcpp::executors::SingleThreadedExecutor exec;
     exec.add_node(node_);
-    exec.spin_some(std::chrono::milliseconds(700));
 
     publish_tirette(tirette_pub, exec, false);
     EXPECT_EQ(node_->getState(), Core::State::WAIT_TIRETTE);
