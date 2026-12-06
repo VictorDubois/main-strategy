@@ -508,18 +508,24 @@ void Core::plotAll()
 #endif
 }
 
-Core::State Core::Loop()
+void Core::Loop()
 {
     publishRemainingTime();
     updateCurrentPose();
 
     m_motion_debug_msg.braking = false;
 
+    if (m_state == State::EXIT)
+    {
+        stopMotors();
+        return;
+    }
+
     if ((m_state != State::WAIT_TIRETTE && m_state != State::INIT_ODOM_TODO) && isTimeToStop())
     {
         stopMotors();
         RCLCPP_INFO_STREAM(this->get_logger(), "Time's up !");
-        return m_state;
+        return;
     }
 
     if (m_state == State::INIT_ODOM_TODO)
@@ -531,206 +537,200 @@ Core::State Core::Loop()
         {
             m_state = State::WAIT_TIRETTE;
         }
+        return;
     }
     else if (m_state == State::WAIT_TIRETTE && !m_strat_movement_received)
     {
         // goal_strat has not ordered anything yet: motors off (default goal is (0, 0), and the
         // robot may still be carried to the table)
         setMotorsSpeed(Vitesse(0), VitesseAngulaire(0), false, false);
+        return;
     }
     // Once goal_strat has given an order, the same motion control runs before the match (recalage
     // bordure). The chrono only starts with the tirette, and isTimeToStop() is not checked in
     // WAIT_TIRETTE.
-    else if (m_state == State::NORMAL || m_state == State::WAIT_TIRETTE)
+
+    m_distance_to_goal = (m_goal_pose.getPosition() - m_current_pose.getPosition()).getNorme();
+
+    if (!orienting())
     {
-        m_distance_to_goal = (m_goal_pose.getPosition() - m_current_pose.getPosition()).getNorme();
+        // orient towards the goal's position
+        m_target_orientation = getAngleToGoal();
 
-        if (!orienting())
+        // update the goal to 0 when reaching a goal => doesn't do much, is overridden quickly
+        // :/ Remaining issue: 90° turns => more than 90° margin? => ça a l'air de marcher :) =>
+        // en fait, il reste des sauts de moins de 3/4 PI => done mais désactivé
+        // @todo, check if very close to target + orientation jump (from the previous iteration)
+        // => done, mais juste en arrêtant le robot. Pas compatible avec un asserv en position
+        // reacting to a goal update? => reserve the new strat_mvnt for the next iteration +
+        // limit speed right away. Currently it is possible to lack the synchronisation with
+        // reverse gear, for instance. Done
+
+        // Manage position overshoots: do not turn around if the position has been overshoot by
+        // 5mm!
+        [[maybe_unused]] Distance l_too_close_threshold = Distance(0.1f);
+        Distance l_reach_goal_dist = Distance(0.02f);
+        /*auto l_delta_orientation = AngleTools::diffAngle(m_target_orientation,
+        m_current_pose.getAngle());
+
+        if (m_distance_to_goal < l_too_close_threshold && ((abs(l_delta_orientation)
+        > 3.f*M_PI/4.f) != reverseGear()))
         {
-            // orient towards the goal's position
-            m_target_orientation = getAngleToGoal();
+            m_target_orientation = AngleTools::wrapAngle(Angle(m_target_orientation + M_PI));
+        }*/
 
-            // update the goal to 0 when reaching a goal => doesn't do much, is overridden quickly
-            // :/ Remaining issue: 90° turns => more than 90° margin? => ça a l'air de marcher :) =>
-            // en fait, il reste des sauts de moins de 3/4 PI => done mais désactivé
-            // @todo, check if very close to target + orientation jump (from the previous iteration)
-            // => done, mais juste en arrêtant le robot. Pas compatible avec un asserv en position
-            // reacting to a goal update? => reserve the new strat_mvnt for the next iteration +
-            // limit speed right away. Currently it is possible to lack the synchronisation with
-            // reverse gear, for instance. Done
-
-            // Manage position overshoots: do not turn around if the position has been overshoot by
-            // 5mm!
-            [[maybe_unused]] Distance l_too_close_threshold = Distance(0.1f);
-            Distance l_reach_goal_dist = Distance(0.02f);
-            /*auto l_delta_orientation = AngleTools::diffAngle(m_target_orientation,
-            m_current_pose.getAngle());
-
-            if (m_distance_to_goal < l_too_close_threshold && ((abs(l_delta_orientation)
-            > 3.f*M_PI/4.f) != reverseGear()))
+        if (m_distance_to_goal < l_reach_goal_dist)
+        {
+            m_target_orientation = m_current_pose.getAngle();
+            if (!m_fine_tuning_linear)
             {
-                m_target_orientation = AngleTools::wrapAngle(Angle(m_target_orientation + M_PI));
-            }*/
-
-            if (m_distance_to_goal < l_reach_goal_dist)
-            {
-                m_target_orientation = m_current_pose.getAngle();
-                if (!m_fine_tuning_linear)
-                {
-                    RCLCPP_INFO_STREAM(this->get_logger(),
-                                       "Arrived at destination, fine-tuning position");
-                    m_pid_position_integral = 0.0f;
-                    m_pid_position_prev_error = 0.0f;
-                }
-                m_fine_tuning_linear = true;
+                RCLCPP_INFO_STREAM(this->get_logger(),
+                                   "Arrived at destination, fine-tuning position");
+                m_pid_position_integral = 0.0f;
+                m_pid_position_prev_error = 0.0f;
             }
-            else
-            {
-                m_fine_tuning_linear = false;
-            }
+            m_fine_tuning_linear = true;
         }
         else
         {
             m_fine_tuning_linear = false;
-
-            // respect the goal's own orientation
-            m_target_orientation = m_goal_pose.getAngle();
-
-            RCLCPP_DEBUG_STREAM(this->get_logger(),
-                                "########################################"
-                                  << std::endl
-                                  << "Positionned, m_orienting to " << m_goal_pose.getAngle()
-                                  << std::endl
-                                  << "########################################" << std::endl);
         }
+    }
+    else
+    {
+        m_fine_tuning_linear = false;
 
-        // Default orientation
-        auto delta_orientation
-          = AngleTools::diffAngle(m_target_orientation, m_current_pose.getAngle());
-
-        // Choose whether the robot should reverse (when it has the choice)
-        chooseReverseGear(AngleTools::wrapAngle(Angle(delta_orientation)));
-
-        // Apply the choosen gear
-        if (reverseGear())
-        {
-            m_target_orientation = AngleTools::wrapAngle(Angle(m_target_orientation + M_PI));
-        }
-
-        // Orientation taking reversing into account
-        delta_orientation = AngleTools::diffAngle(m_target_orientation, m_current_pose.getAngle());
-        m_motion_debug_msg.delta_orientation = static_cast<float>(delta_orientation);
-
-        // Inhibit linear speed if there are obstacles
-
-        // --- DNF pipeline ---
-        // Step 1: build the attractive potential centred on the target heading delta_orientation.
-        // target() returns a log-cosh hill; tuningSpread controls its width (wider = smoother
-        // turns).
-        for (int i = 0; i < NB_NEURONS; i += 1)
-        {
-            m_goal_output[i]
-              = target(m_tuning_spread, m_tuning_offset, angle_to_neuron_id(delta_orientation), i);
-        }
-
-        // Step 2: sum attractive (goal) and repulsive (lidar) potentials into m_angular_landscape.
-        // Lidar contribution is commented out for now; re-enable by adding m_lidar_output[i].
-        for (int i = 0; i < NB_NEURONS; i += 1)
-        {
-            m_angular_landscape[i] = m_goal_output[i];
-            //+m_lidar_output[i];
-        }
-
-        // Step 3: differentiate to get the gradient; evaluate at neuron 0 (robot's heading).
-        // Positive gradient → field is higher to the left → angular_speed_cmd > 0 → turn left.
-        differentiate(m_angular_landscape, m_angular_speed_vector, NB_NEURONS, 3000.);
-        m_angular_speed_cmd = VitesseAngulaire(m_angular_speed_vector[angle_to_neuron_id(
-          Angle(0))]); // Angle(0) corresponds to the robot's current heading
-        // RCLCPP_DEBUG_STREAM(this->get_logger(), ",m_angular_speed_cmd = " <<
-        // m_angular_speed_cmd << std::endl);
-
-        if (m_fine_tuning_linear)
-        {
-            fineTunePositionPID();
-        }
-        else
-        {
-            limitLinearSpeedCmdByGoal();
-        }
-
-        {
-            double l_cap
-              = static_cast<double>(m_default_linear_speed) * m_speed_inhibition_from_obstacle;
-            m_linear_speed_cmd
-              = Vitesse(std::clamp(static_cast<double>(m_linear_speed_cmd), -l_cap, l_cap));
-        }
-
-        limitAngularSpeedCmd(m_angular_speed_cmd);
-
-        limitAcceleration();
-
-        if (DISABLE_LINEAR_SPEED || (orienting() && !allowFineTuningLinear()))
-        {
-            m_linear_speed_cmd = 0;
-            RCLCPP_DEBUG_STREAM(this->get_logger(), "linear speed disabled");
-        }
-
-        if (DISABLE_ANGULAR_SPEED || stop_angular())
-        {
-            m_angular_speed_cmd = 0;
-            m_angular_accel = AccelerationAngulaire(0.0);
-            RCLCPP_DEBUG_STREAM(this->get_logger(), "angular speed disabled");
-        }
-
-        // Modulate linear speed by angular speed: stop going forward when you want to turn
-        limitLinearSpeedByAngularSpeed(m_angular_speed_cmd);
+        // respect the goal's own orientation
+        m_target_orientation = m_goal_pose.getAngle();
 
         RCLCPP_DEBUG_STREAM(this->get_logger(),
-                            "linear speed = "
-                              << m_linear_speed << ", m_orienting = " << orienting()
-                              << ", speed inihib from obstacles = "
-                              << m_speed_inhibition_from_obstacle << " * " << m_default_linear_speed
-                              << ", angular_speed_cmd = " << m_angular_speed_cmd
-                              << ", linear_speed_cmd = " << m_linear_speed_cmd << std::endl);
-
-        m_motion_debug_msg.header.stamp = this->now();
-        m_motion_debug_msg.linear_speed = static_cast<float>(m_linear_speed);
-        m_motion_debug_msg.linear_speed_cmd = static_cast<float>(m_linear_speed_cmd);
-        m_motion_debug_msg.angular_speed = static_cast<float>(m_angular_speed);
-        m_motion_debug_msg.angular_speed_cmd = static_cast<float>(m_angular_speed_cmd);
-        m_motion_debug_msg.speed_inhibition_from_obstacle = m_speed_inhibition_from_obstacle;
-        m_motion_debug_msg.default_linear_speed = static_cast<float>(m_default_linear_speed);
-        m_motion_debug_msg.orienting = orienting();
-        m_motion_debug_msg.linear_speed_disabled = (DISABLE_LINEAR_SPEED || orienting());
-        m_motion_debug_msg.angular_speed_disabled = (DISABLE_ANGULAR_SPEED || stop_angular());
-        m_motion_debug_msg.reverse_gear = m_reverse_gear;
-        m_motion_debug_msg.stopped_by_obstacle = m_stopped_by_obstacle;
-        m_motion_debug_msg.stopped_by_goalstrat = m_stopped_by_goalstrat;
-        m_motion_debug_msg.distance_to_goal = static_cast<float>(m_distance_to_goal);
-        m_motion_debug_msg.fine_tuning_linear = m_fine_tuning_linear;
-        m_motion_debug_msg.pid_position_error = m_pid_position_prev_error;
-        m_motion_debug_msg.pid_position_integral = m_pid_position_integral;
-        m_motion_debug_pub->publish(m_motion_debug_msg);
-        publishDnfDebug();
-
-        // Simulation only (recalageCmdVel > 0): push against the wall with a small constant
-        // cmd_vel (sign handled by reverseGear() in setMotorsSpeed)
-        if (recalage_bordure() && m_recalage_cmd_vel > 0.)
-        {
-            m_linear_speed_cmd = Vitesse(m_recalage_cmd_vel);
-            m_angular_speed_cmd = VitesseAngulaire(0);
-        }
-
-        // Set motors speed according to values computed before
-        setMotorsSpeed(m_linear_speed_cmd, m_angular_speed_cmd, true, false);
-
-    } // End of m_state == State::NORMAL (or WAIT_TIRETTE with an order from goal_strat)
-    if (m_state == State::EXIT)
-    {
-        stopMotors();
+                            "########################################"
+                              << std::endl
+                              << "Positionned, m_orienting to " << m_goal_pose.getAngle()
+                              << std::endl
+                              << "########################################" << std::endl);
     }
 
-    return m_state;
+    // Default orientation
+    auto delta_orientation = AngleTools::diffAngle(m_target_orientation, m_current_pose.getAngle());
+
+    // Choose whether the robot should reverse (when it has the choice)
+    chooseReverseGear(AngleTools::wrapAngle(Angle(delta_orientation)));
+
+    // Apply the choosen gear
+    if (reverseGear())
+    {
+        m_target_orientation = AngleTools::wrapAngle(Angle(m_target_orientation + M_PI));
+    }
+
+    // Orientation taking reversing into account
+    delta_orientation = AngleTools::diffAngle(m_target_orientation, m_current_pose.getAngle());
+    m_motion_debug_msg.delta_orientation = static_cast<float>(delta_orientation);
+
+    // Inhibit linear speed if there are obstacles
+
+    // --- DNF pipeline ---
+    // Step 1: build the attractive potential centred on the target heading delta_orientation.
+    // target() returns a log-cosh hill; tuningSpread controls its width (wider = smoother
+    // turns).
+    for (int i = 0; i < NB_NEURONS; i += 1)
+    {
+        m_goal_output[i]
+          = target(m_tuning_spread, m_tuning_offset, angle_to_neuron_id(delta_orientation), i);
+    }
+
+    // Step 2: sum attractive (goal) and repulsive (lidar) potentials into m_angular_landscape.
+    // Lidar contribution is commented out for now; re-enable by adding m_lidar_output[i].
+    for (int i = 0; i < NB_NEURONS; i += 1)
+    {
+        m_angular_landscape[i] = m_goal_output[i];
+        //+m_lidar_output[i];
+    }
+
+    // Step 3: differentiate to get the gradient; evaluate at neuron 0 (robot's heading).
+    // Positive gradient → field is higher to the left → angular_speed_cmd > 0 → turn left.
+    differentiate(m_angular_landscape, m_angular_speed_vector, NB_NEURONS, 3000.);
+    m_angular_speed_cmd = VitesseAngulaire(m_angular_speed_vector[angle_to_neuron_id(
+      Angle(0))]); // Angle(0) corresponds to the robot's current heading
+    // RCLCPP_DEBUG_STREAM(this->get_logger(), ",m_angular_speed_cmd = " <<
+    // m_angular_speed_cmd << std::endl);
+
+    if (m_fine_tuning_linear)
+    {
+        fineTunePositionPID();
+    }
+    else
+    {
+        limitLinearSpeedCmdByGoal();
+    }
+
+    {
+        double l_cap
+          = static_cast<double>(m_default_linear_speed) * m_speed_inhibition_from_obstacle;
+        m_linear_speed_cmd
+          = Vitesse(std::clamp(static_cast<double>(m_linear_speed_cmd), -l_cap, l_cap));
+    }
+
+    limitAngularSpeedCmd(m_angular_speed_cmd);
+
+    limitAcceleration();
+
+    if (DISABLE_LINEAR_SPEED || (orienting() && !allowFineTuningLinear()))
+    {
+        m_linear_speed_cmd = 0;
+        RCLCPP_DEBUG_STREAM(this->get_logger(), "linear speed disabled");
+    }
+
+    if (DISABLE_ANGULAR_SPEED || stop_angular())
+    {
+        m_angular_speed_cmd = 0;
+        m_angular_accel = AccelerationAngulaire(0.0);
+        RCLCPP_DEBUG_STREAM(this->get_logger(), "angular speed disabled");
+    }
+
+    // Modulate linear speed by angular speed: stop going forward when you want to turn
+    limitLinearSpeedByAngularSpeed(m_angular_speed_cmd);
+
+    RCLCPP_DEBUG_STREAM(this->get_logger(),
+                        "linear speed = "
+                          << m_linear_speed << ", m_orienting = " << orienting()
+                          << ", speed inihib from obstacles = " << m_speed_inhibition_from_obstacle
+                          << " * " << m_default_linear_speed
+                          << ", angular_speed_cmd = " << m_angular_speed_cmd
+                          << ", linear_speed_cmd = " << m_linear_speed_cmd << std::endl);
+
+    m_motion_debug_msg.header.stamp = this->now();
+    m_motion_debug_msg.linear_speed = static_cast<float>(m_linear_speed);
+    m_motion_debug_msg.linear_speed_cmd = static_cast<float>(m_linear_speed_cmd);
+    m_motion_debug_msg.angular_speed = static_cast<float>(m_angular_speed);
+    m_motion_debug_msg.angular_speed_cmd = static_cast<float>(m_angular_speed_cmd);
+    m_motion_debug_msg.speed_inhibition_from_obstacle = m_speed_inhibition_from_obstacle;
+    m_motion_debug_msg.default_linear_speed = static_cast<float>(m_default_linear_speed);
+    m_motion_debug_msg.orienting = orienting();
+    m_motion_debug_msg.linear_speed_disabled = (DISABLE_LINEAR_SPEED || orienting());
+    m_motion_debug_msg.angular_speed_disabled = (DISABLE_ANGULAR_SPEED || stop_angular());
+    m_motion_debug_msg.reverse_gear = m_reverse_gear;
+    m_motion_debug_msg.stopped_by_obstacle = m_stopped_by_obstacle;
+    m_motion_debug_msg.stopped_by_goalstrat = m_stopped_by_goalstrat;
+    m_motion_debug_msg.distance_to_goal = static_cast<float>(m_distance_to_goal);
+    m_motion_debug_msg.fine_tuning_linear = m_fine_tuning_linear;
+    m_motion_debug_msg.pid_position_error = m_pid_position_prev_error;
+    m_motion_debug_msg.pid_position_integral = m_pid_position_integral;
+    m_motion_debug_pub->publish(m_motion_debug_msg);
+    publishDnfDebug();
+
+    // Simulation only (recalageCmdVel > 0): push against the wall with a small constant
+    // cmd_vel (sign handled by reverseGear() in setMotorsSpeed)
+    if (recalage_bordure() && m_recalage_cmd_vel > 0.)
+    {
+        m_linear_speed_cmd = Vitesse(m_recalage_cmd_vel);
+        m_angular_speed_cmd = VitesseAngulaire(0);
+    }
+
+    // Set motors speed according to values computed before
+    setMotorsSpeed(m_linear_speed_cmd, m_angular_speed_cmd, true, false);
+
+    return;
 }
 
 void Core::publishRemainingTime()

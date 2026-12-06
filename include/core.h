@@ -77,7 +77,7 @@ public:
     Core();
     ~Core();
     int Setup();
-    State Loop();
+    void Loop();
 
     // Read-only accessor for tests
     State getState() const
@@ -210,7 +210,8 @@ private:
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr m_lidar_behind_sub;
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr m_tirette_sub;
 
-    // The robot boots without the tirette: the match only starts once it was seen inserted, then removed
+    // The robot boots without the tirette: the match only starts once it was seen inserted, then
+    // removed
     bool m_tirette_inserted = false;
     // Before the match, motors stay off until goal_strat gives a first order (recalage bordure)
     bool m_strat_movement_received = false;
