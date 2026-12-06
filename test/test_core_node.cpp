@@ -13,6 +13,7 @@
  */
 
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -20,6 +21,9 @@
 #include <gtest/gtest.h>
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/bool.hpp>
+
+#include <krabi_msgs/msg/motors_cmd.hpp>
+#include <krabi_msgs/msg/strat_movement.hpp>
 
 #include "core.h"
 
@@ -210,6 +214,111 @@ TEST_F(CoreNodeTest, TiretteInsertedThenRemovedStartsMatch)
     EXPECT_EQ(node_->getState(), Core::State::WAIT_TIRETTE);
     publish_tirette(tirette_pub, exec, true);
     EXPECT_EQ(node_->getState(), Core::State::NORMAL);
+}
+
+// ---------------------------------------------------------------------------
+// Movement orders before the match (recalage bordure)
+// ---------------------------------------------------------------------------
+
+namespace
+{
+krabi_msgs::msg::StratMovement makeOrder(uint32_t a_orient, uint32_t a_reverse_gear)
+{
+    krabi_msgs::msg::StratMovement l_order;
+    l_order.orient = a_orient;
+    l_order.reverse_gear = a_reverse_gear;
+    l_order.header.frame_id = "map";
+    l_order.goal_pose.header.frame_id = "map";
+    l_order.goal_pose.pose.orientation.w = 1.;
+    l_order.max_speed.linear.x = 0.5;
+    return l_order;
+}
+} // namespace
+
+class CoreOrdersTest : public CoreNodeTest
+{
+protected:
+    // Send the order every 50 ms for up to a_timeout_ms, until a motors_cmd of the order arrives
+    // (the order is only known by Core once the subscription is matched)
+    krabi_msgs::msg::MotorsCmd sendOrderAndGetMotorsCmd(
+      const krabi_msgs::msg::StratMovement& a_order,
+      const std::function<bool(const krabi_msgs::msg::MotorsCmd&)>& a_wanted)
+    {
+        node_->Setup();
+        auto l_order_pub = node_->create_publisher<krabi_msgs::msg::StratMovement>("strat_movement", 5);
+        krabi_msgs::msg::MotorsCmd l_last;
+        bool l_found = false;
+        auto l_sub = node_->create_subscription<krabi_msgs::msg::MotorsCmd>(
+          "motors_cmd",
+          10,
+          [&](krabi_msgs::msg::MotorsCmd::SharedPtr a_msg)
+          {
+              if (a_wanted(*a_msg))
+              {
+                  l_last = *a_msg;
+                  l_found = true;
+              }
+          });
+
+        EXPECT_TRUE(spin_until([this]() { return node_->getState() == Core::State::WAIT_TIRETTE; }, 3000));
+        EXPECT_TRUE(spin_until(
+          [&]()
+          {
+              l_order_pub->publish(a_order);
+              return l_found;
+          },
+          3000));
+        return l_last;
+    }
+};
+
+// The robot pushes against the wall with a fixed PWM (the speed PID is bypassed), backwards when
+// the back is against the wall. 400 is for the brushless motors (20 for DC motors).
+TEST_F(CoreOrdersTest, RecalageBordureBackwardsOverridesThePwmNegatively)
+{
+    const auto l_cmd = sendOrderAndGetMotorsCmd(
+      makeOrder(krabi_msgs::msg::StratMovement::RECALAGE_BORDURE,
+                krabi_msgs::msg::StratMovement::REVERSE),
+      [](const krabi_msgs::msg::MotorsCmd& m) { return m.override_pwm; });
+
+    EXPECT_TRUE(l_cmd.override_pwm);
+    EXPECT_TRUE(l_cmd.enable_motors);
+    EXPECT_EQ(l_cmd.pwm_override_left, -400);
+    EXPECT_EQ(l_cmd.pwm_override_right, -400);
+}
+
+TEST_F(CoreOrdersTest, RecalageBordureForwardsOverridesThePwmPositively)
+{
+    const auto l_cmd = sendOrderAndGetMotorsCmd(
+      makeOrder(krabi_msgs::msg::StratMovement::RECALAGE_BORDURE,
+                krabi_msgs::msg::StratMovement::FORWARD),
+      [](const krabi_msgs::msg::MotorsCmd& m) { return m.override_pwm; });
+
+    EXPECT_TRUE(l_cmd.override_pwm);
+    EXPECT_EQ(l_cmd.pwm_override_left, 400);
+    EXPECT_EQ(l_cmd.pwm_override_right, 400);
+}
+
+// Any other order uses the speed PID, never the PWM override
+TEST_F(CoreOrdersTest, OtherOrdersDoNotOverrideThePwm)
+{
+    const auto l_cmd = sendOrderAndGetMotorsCmd(
+      makeOrder(krabi_msgs::msg::StratMovement::GO_TO_GOALPOSE_POSITION,
+                krabi_msgs::msg::StratMovement::FORWARD),
+      [](const krabi_msgs::msg::MotorsCmd& m) { return m.enable_motors; });
+
+    EXPECT_TRUE(l_cmd.enable_motors);
+    EXPECT_FALSE(l_cmd.override_pwm);
+}
+
+// The robot is ordered to move before the match (recalage): the match has not started for all that
+TEST_F(CoreOrdersTest, AnOrderBeforeTheMatchDoesNotStartTheMatch)
+{
+    sendOrderAndGetMotorsCmd(makeOrder(krabi_msgs::msg::StratMovement::GO_TO_GOALPOSE_POSITION,
+                                       krabi_msgs::msg::StratMovement::FORWARD),
+                             [](const krabi_msgs::msg::MotorsCmd& m) { return m.enable_motors; });
+    EXPECT_EQ(node_->getState(), Core::State::WAIT_TIRETTE);
+    EXPECT_FALSE(node_->isOver());
 }
 
 // ---------------------------------------------------------------------------
