@@ -372,8 +372,8 @@ void Core::setMotorsSpeed(Vitesse linearSpeed,
         new_parameters.max_current_right = 0.4f;
         new_motors_pwm_cmd.enable_motors = enable;
         new_motors_pwm_cmd.override_pwm = true;
-        new_motors_pwm_cmd.pwm_override_left = 20;
-        new_motors_pwm_cmd.pwm_override_right = 20;
+        new_motors_pwm_cmd.pwm_override_left = 400;  // 20 for DC motors, 400 for brushless
+        new_motors_pwm_cmd.pwm_override_right = 400; // 20 for DC motors, 400 for brushless
         if (reverseGear())
         {
             new_motors_pwm_cmd.pwm_override_left = -new_motors_pwm_cmd.pwm_override_left;
@@ -588,7 +588,6 @@ Core::State Core::Loop()
             {
                 m_fine_tuning_linear = false;
             }
-
         }
         else
         {
